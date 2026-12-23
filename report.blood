@@ -1,0 +1,372 @@
+/// Renders the totals in every output format.
+namespace rloc
+
+struct Counted { path: str, relative: str, language: str, counts: Counts }
+
+struct Row { name: str, files: u64, counts: Counts }
+
+struct Summary { files: Vec<Counted>, languages: Vec<Row>, sum: Row, seconds: f64 }
+
+fn Summary.new(move files: Vec<Counted>, seconds: f64) -> Summary {
+    let index: Map<str, u64> = Map.new()
+    let languages: Vec<Row> = []
+    let sum = Row { name: "SUM", files: 0, counts: Counts {} }
+    for f in files {
+        let at = index.lookup(f.language) ?? languages.len()
+        if at == languages.len() {
+            index.insert(f.language.clone(), at)
+            languages.push(Row { name: f.language.clone(), files: 0, counts: Counts {} })
+        }
+        languages[at].files += 1
+        languages[at].counts.add(f.counts)
+        sum.files += 1
+        sum.counts.add(f.counts)
+    }
+    languages.sort_by { a, b => b.counts.code.cmp(a.counts.code).then(a.name.cmp(b.name)) }
+    Summary { files: move files, languages: move languages, sum: move sum, seconds }
+}
+
+fn Summary.rate(s: Summary, amount: u64) -> f64 { if s.seconds > 0.0 { amount.to_f64() / s.seconds } else { 0.0 } }
+
+@derive(Eq, Copy)
+enum Format { Table, Json, Csv, Yaml, Markdown, Sql, Xml }
+
+@derive(Eq, Copy)
+enum SortKey { Language, Files, Code, Comments, Blanks, Total }
+
+struct Layout {
+    format: Format
+    by_file: bool
+    by_file_by_lang: bool
+    hide_rate: bool
+    sort: SortKey
+    show_total: bool
+    csv_delimiter: str
+    by_percent: bool
+    cutoff: Option<u64>
+    styled: bool
+}
+
+fn render(s: Summary, l: Layout) -> str {
+    match l.format {
+        .Table => render_table(s, l)
+        .Json => render_json(s)
+        .Csv => render_csv(s, l)
+        .Yaml => render_yaml(s)
+        .Markdown => render_markdown(s, l)
+        .Sql => render_sql(s, l)
+        .Xml => render_xml(s, l)
+    }
+}
+
+/// The languages, with those in fewer than `cutoff` files joined as `Other`.
+priv fn Summary.rows(s: Summary, cutoff: Option<u64>) -> Vec<Row> {
+    let least = cutoff ?? 0
+    let rows: Vec<Row> = []
+    let other = Row { name: "Other", files: 0, counts: Counts {} }
+    for r in s.languages {
+        if r.files >= least {
+            rows.push(r.clone())
+        } else {
+            other.files += r.files
+            other.counts.add(r.counts)
+        }
+    }
+    if other.files > 0 { rows.push(move other) }
+    rows
+}
+
+priv fn sort_rows(mut rows: Vec<Row>, key: SortKey) {
+    rows.sort_by { a, b => match key {
+        .Language => a.name.cmp(b.name)
+        .Files => b.files.cmp(a.files)
+        .Code => b.counts.code.cmp(a.counts.code)
+        .Comments => b.counts.comments.cmp(a.counts.comments)
+        .Blanks => b.counts.blanks.cmp(a.counts.blanks)
+        .Total => b.counts.total().cmp(a.counts.total())
+    } }
+}
+
+priv fn fixed(x: f64, decimals: u8) -> str {
+    let out = ""
+    std.text.push_f64_ties_even(mut out, x, decimals)
+    out
+}
+
+priv fn percent(value: u64, total: u64) -> str {
+    if total == 0 { "0.00%" } else { "${fixed(value.to_f64() / total.to_f64() * 100.0, 2)}%" }
+}
+
+priv fn render_table(s: Summary, l: Layout) -> str {
+    let out = ""
+    if !l.hide_rate {
+        let lines = s.sum.counts.total()
+        out.push("\n${s.sum.files} files processed in ${fixed(s.seconds, 3)}s")
+        out.push(" (${fixed(s.rate(s.sum.files), 0)} files/s, ${fixed(s.rate(lines), 0)} lines/s)\n")
+    }
+    if l.by_file || l.by_file_by_lang {
+        out.push("\n")
+        out.push(file_table(s, l.styled))
+    }
+    if !l.by_file || l.by_file_by_lang {
+        out.push("\n")
+        out.push(language_table(s, l))
+    }
+    out
+}
+
+priv fn file_table(s: Summary, styled: bool) -> str {
+    let order: Vec<u64> = []
+    for i in 0..s.files.len() { order.push(i) }
+    order.sort_by { a, b => s.files[b].counts.code.cmp(s.files[a].counts.code).then(a.cmp(b)) }
+    let rows: Vec<Vec<str>> = []
+    for i in order {
+        let f = s.files[i]
+        let c = f.counts
+        rows.push([f.path.clone(), f.language.clone(), "${c.blanks}", "${c.comments}", "${c.code}"])
+    }
+    grid(["File", "Language", "Blank", "Comment", "Code"], rows, false, styled)
+}
+
+priv fn language_table(s: Summary, l: Layout) -> str {
+    let headers: Vec<str> = ["Language", "Files", "Blank", "Comment", "Code"]
+    if l.show_total { headers.push("Total") }
+    let languages = s.rows(l.cutoff)
+    sort_rows(mut languages, l.sort)
+    let sum = s.sum.counts
+    let rows: Vec<Vec<str>> = []
+    for r in languages {
+        let c = r.counts
+        let row: Vec<str> = if l.by_percent {
+            [r.name.clone(), percent(r.files, s.sum.files), percent(c.blanks, sum.blanks), percent(c.comments, sum.comments), percent(c.code, sum.code)]
+        } else {
+            [r.name.clone(), "${r.files}", "${c.blanks}", "${c.comments}", "${c.code}"]
+        }
+        if l.show_total { row.push(if l.by_percent { percent(c.total(), sum.total()) } else { "${c.total()}" }) }
+        rows.push(move row)
+    }
+    let last: Vec<str> = if l.by_percent {
+        ["SUM", "100.00%", "100.00%", "100.00%", "100.00%"]
+    } else {
+        ["SUM", "${s.sum.files}", "${sum.blanks}", "${sum.comments}", "${sum.code}"]
+    }
+    if l.show_total { last.push(if l.by_percent { "100.00%" } else { "${sum.total()}" }) }
+    rows.push(move last)
+    grid(headers, rows, true, l.styled)
+}
+
+priv const CODE_COLUMN: u64 = 4
+
+/// A box-drawn table. When `styled`, the header is bold, code is green and so is a bold last row's.
+fn grid(headers: Vec<str>, rows: Vec<Vec<str>>, bold_last: bool, styled: bool) -> str {
+    let widths: Vec<u64> = []
+    for h in headers { widths.push(std.text.str_width(h)) }
+    for row in rows {
+        for c in 0..row.len() { widths[c] = std.num.max<u64>(widths[c], std.text.str_width(row[c])) }
+    }
+    let out = ""
+    push_rule("┌", "─", "┬", "┐", widths, mut out)
+    push_cells(headers, widths, styled, false, mut out)
+    push_rule("╞", "═", "╪", "╡", widths, mut out)
+    for r in 0..rows.len() {
+        push_cells(rows[r], widths, styled && bold_last && r + 1 == rows.len(), styled, mut out)
+    }
+    push_rule("└", "─", "┴", "┘", widths, mut out)
+    out
+}
+
+priv fn push_rule(left: str, line: str, joint: str, right: str, widths: Vec<u64>, mut out: str) {
+    out.push(left)
+    for c in 0..widths.len() {
+        if c > 0 { out.push(joint) }
+        out.push(line.repeat(widths[c] + 2))
+    }
+    out.push("$right\n")
+}
+
+priv fn push_cells(cells: Vec<str>, widths: Vec<u64>, bold: bool, green_code: bool, mut out: str) {
+    for c in 0..cells.len() {
+        let green = green_code && c == CODE_COLUMN
+        out.push(if c == 0 { "│ " } else { "┆ " })
+        if bold { out.push("\x1b[1m") }
+        if green { out.push("\x1b[32m") }
+        out.push(cells[c])
+        if bold || green { out.push("\x1b[0m") }
+        push_padding(widths[c] + 1, cells[c], mut out)
+    }
+    out.push("│\n")
+}
+
+priv fn render_json(s: Summary) -> str {
+    let out = "{\n"
+    let lines = s.sum.counts.total()
+    out.push("  \"header\": {\n    \"cloc_version\": \"$VERSION\",\n")
+    out.push("    \"elapsed_seconds\": ${std.json.encode(s.seconds)},\n")
+    out.push("    \"n_files\": ${s.sum.files},\n    \"n_lines\": $lines,\n")
+    out.push("    \"files_per_second\": ${std.json.encode(s.rate(s.sum.files))},\n")
+    out.push("    \"lines_per_second\": ${std.json.encode(s.rate(lines))}\n  },\n")
+    push_json_rows(s.languages, s.sum, mut out)
+    out
+}
+
+/// Writes one member per language and the sum, and closes the object.
+fn push_json_rows(rows: Vec<Row>, sum: Row, mut out: str) {
+    for r in rows {
+        push_json_row(r, mut out)
+        out.push(",\n")
+    }
+    push_json_row(sum, mut out)
+    out.push("\n}\n")
+}
+
+priv fn push_json_row(r: Row, mut out: str) {
+    let c = r.counts
+    out.push("  ${std.json.encode(r.name)}: {\n    \"nFiles\": ${r.files},\n    \"blank\": ${c.blanks},\n")
+    out.push("    \"comment\": ${c.comments},\n    \"code\": ${c.code}\n  }")
+}
+
+priv fn render_yaml(s: Summary) -> str {
+    let lines = s.sum.counts.total()
+    let out = "header:\n  cloc_version: $VERSION\n  elapsed_seconds: ${std.json.encode(s.seconds)}\n"
+    out.push("  n_files: ${s.sum.files}\n  n_lines: $lines\n")
+    out.push("  files_per_second: ${std.json.encode(s.rate(s.sum.files))}\n")
+    out.push("  lines_per_second: ${std.json.encode(s.rate(lines))}\n")
+    for r in s.languages { push_yaml_row(r, mut out) }
+    push_yaml_row(s.sum, mut out)
+    out
+}
+
+priv fn push_yaml_row(r: Row, mut out: str) {
+    let c = r.counts
+    out.push("${yaml_key(r.name)}:\n  nFiles: ${r.files}\n  blank: ${c.blanks}\n  comment: ${c.comments}\n  code: ${c.code}\n")
+}
+
+/// Quotes a language name that YAML would not read as that same string.
+priv fn yaml_key(name: str) -> str {
+    let n: [u8] = name
+    let plain = n.len() > 0 && std.text.is_ascii_alpha(n[0]) && n[n.len() - 1] != ' '
+        && !name.contains(": ") && !name.contains(" #") && !name.ends_with(":") && !name.contains("\n") && !is_yaml_word(name)
+    if plain { name.clone() } else { std.json.encode(name) }
+}
+
+priv fn is_yaml_word(name: str) -> bool {
+    for w in ["true", "false", "null", "yes", "no", "on", "off", "y", "n"] {
+        if std.text.eq_ignore_ascii_case(name, w) { return true }
+    }
+    false
+}
+
+priv fn render_csv(s: Summary, l: Layout) -> str {
+    let out = ""
+    if l.by_file {
+        push_csv(["File", "Language", "Blank", "Comment", "Code"], l.csv_delimiter, mut out)
+        for f in s.files {
+            let c = f.counts
+            push_csv([f.path.clone(), f.language.clone(), "${c.blanks}", "${c.comments}", "${c.code}"], l.csv_delimiter, mut out)
+        }
+        return out
+    }
+    push_csv(["Language", "Files", "Blank", "Comment", "Code"], l.csv_delimiter, mut out)
+    let rows = s.rows(l.cutoff)
+    rows.push(s.sum.clone())
+    for r in rows {
+        let c = r.counts
+        push_csv([r.name.clone(), "${r.files}", "${c.blanks}", "${c.comments}", "${c.code}"], l.csv_delimiter, mut out)
+    }
+    out
+}
+
+priv fn push_csv(cells: Vec<str>, delimiter: str, mut out: str) {
+    for i in 0..cells.len() {
+        if i > 0 { out.push(delimiter) }
+        let c = cells[i]
+        if c.contains(delimiter) || c.contains("\"") || c.contains("\n") || c.contains("\r") {
+            out.push("\"${c.replace("\"", "\"\"")}\"")
+        } else {
+            out.push(c)
+        }
+    }
+    out.push("\n")
+}
+
+priv fn render_markdown(s: Summary, l: Layout) -> str {
+    let out = ""
+    if !l.hide_rate { out.push("\n**${s.sum.files} files** processed in **${fixed(s.seconds, 3)}s**\n\n") }
+    if l.by_file {
+        out.push("| File | Language | Blank | Comment | Code |\n|------|----------|------:|--------:|-----:|\n")
+        for f in s.files {
+            let c = f.counts
+            out.push("| ${f.path} | ${f.language} | ${c.blanks} | ${c.comments} | ${c.code} |\n")
+        }
+        return out
+    }
+    out.push("| Language | Files | Blank | Comment | Code |")
+    out.push(if l.show_total { " Total |\n" } else { "\n" })
+    out.push("| :--- | ---: | ---: | ---: | ---: |")
+    out.push(if l.show_total { " ---: |\n" } else { "\n" })
+    for r in s.rows(l.cutoff) {
+        let c = r.counts
+        out.push("| ${r.name} | ${r.files} | ${c.blanks} | ${c.comments} | ${c.code} |")
+        out.push(if l.show_total { " ${c.total()} |\n" } else { "\n" })
+    }
+    let c = s.sum.counts
+    out.push("| **SUM** | **${s.sum.files}** | **${c.blanks}** | **${c.comments}** | **${c.code}** |")
+    out.push(if l.show_total { " **${c.total()}** |\n" } else { "\n" })
+    out
+}
+
+priv fn sql_text(s: str) -> str { s.replace("'", "''") }
+
+priv fn render_sql(s: Summary, l: Layout) -> str {
+    let out = "CREATE TABLE t (\n"
+    if l.by_file {
+        out.push("    File TEXT,\n    Language TEXT,\n    nBlank INTEGER,\n    nComment INTEGER,\n    nCode INTEGER\n);\n\n")
+        for f in s.files {
+            let c = f.counts
+            out.push("INSERT INTO t VALUES ('${sql_text(f.path)}', '${sql_text(f.language)}', ${c.blanks}, ${c.comments}, ${c.code});\n")
+        }
+        return out
+    }
+    out.push("    Language TEXT,\n    nFiles INTEGER,\n    nBlank INTEGER,\n    nComment INTEGER,\n    nCode INTEGER\n);\n\n")
+    let rows = s.rows(l.cutoff)
+    rows.push(s.sum.clone())
+    for r in rows {
+        let c = r.counts
+        out.push("INSERT INTO t VALUES ('${sql_text(r.name)}', ${r.files}, ${c.blanks}, ${c.comments}, ${c.code});\n")
+    }
+    out
+}
+
+priv fn xml_text(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;")
+}
+
+priv fn push_xml_counts(c: Counts, indent: str, mut out: str) {
+    out.push("$indent<blank>${c.blanks}</blank>\n$indent<comment>${c.comments}</comment>\n$indent<code>${c.code}</code>\n")
+}
+
+priv fn render_xml(s: Summary, l: Layout) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<results>\n  <header>\n"
+    out.push("    <n_files>${s.sum.files}</n_files>\n    <n_lines>${s.sum.counts.total()}</n_lines>\n")
+    out.push("    <elapsed_seconds>${fixed(s.seconds, 3)}</elapsed_seconds>\n  </header>\n")
+    if l.by_file {
+        out.push("  <files>\n")
+        for f in s.files {
+            out.push("    <file>\n      <name>${xml_text(f.path)}</name>\n      <language>${xml_text(f.language)}</language>\n")
+            push_xml_counts(f.counts, "      ", mut out)
+            out.push("    </file>\n")
+        }
+        out.push("  </files>\n</results>\n")
+        return out
+    }
+    out.push("  <languages>\n")
+    for r in s.rows(l.cutoff) {
+        out.push("    <language name=\"${xml_text(r.name)}\">\n      <files>${r.files}</files>\n")
+        push_xml_counts(r.counts, "      ", mut out)
+        out.push("    </language>\n")
+    }
+    out.push("  </languages>\n  <total>\n    <files>${s.sum.files}</files>\n")
+    push_xml_counts(s.sum.counts, "    ", mut out)
+    out.push("  </total>\n</results>\n")
+    out
+}

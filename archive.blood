@@ -1,0 +1,69 @@
+/// Unpacks archives into a folder so their files can be counted.
+namespace rloc
+
+fn is_archive(path: str) -> bool {
+    let e = extension_of(path)
+    e == "zip" || e == "tar" || e == "gz" || e == "tgz"
+}
+
+struct BadArchive { message: str }
+
+/// Unpacks `path` below `dest`, leaving out members that would land outside it.
+fn unpack(path: str, dest: str) needs { std.sys.Fs } fails { std.sys.IoError, BadArchive } {
+    let data = std.sys.Fs.read(path)?
+    let e = extension_of(path)
+    if e == "zip" { return unpack_zip(data, dest)? }
+    if e == "tar" { return unpack_tar(data, dest)? }
+    let plain: Vec<u8> = []
+    let d = std.compress.gzip.Decoder.new()
+    try {
+        d.push_bounded(data, std.u64.MAX, mut plain)?
+        d.finish(mut plain)?
+    } catch { _ => fail BadArchive { message: "not a gzip file" } }
+    unpack_tar(plain, dest)?
+}
+
+priv fn unpack_zip(data: [u8], dest: str) needs { std.sys.Fs } fails { std.sys.IoError, BadArchive } {
+    let archive = zip.Archive.from_bytes(data) catch { _ => fail BadArchive { message: "not a zip file" } }
+    let entries = archive.entries()
+    for i in 0..entries.len() {
+        if entries[i].path.ends_with("/") { continue }
+        let bytes = archive.bytes_at(i, zip.Options.default()) catch { _ => fail BadArchive { message: "damaged zip member" } }
+        write_member(dest, entries[i].path, bytes)?
+    }
+}
+
+priv fn unpack_tar(data: [u8], dest: str) needs { std.sys.Fs } fails { std.sys.IoError, BadArchive } {
+    let r = tar.Reader.with_options(tar.Options.raw())
+    r.push(data)
+    r.finish()
+    let path: Option<str> = .None
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let step = r.next() catch { _ => fail BadArchive { message: "damaged tar file" } }
+        match step {
+            .Entry { header } => {
+                path = if header.kind is .Regular { .Some(header.path.clone()) } else { .None }
+                bytes.truncate(0)
+            }
+            .Data { at, len } => bytes.push_bytes(r.buffer()[at..(at + len)])
+            .EntryEnd => if path is .Some(p) { write_member(dest, p, bytes.view_of())? }
+            .End | .NeedMore => return
+        }
+    }
+}
+
+priv fn write_member(dest: str, name: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !stays_inside(name) { return }
+    let path = std.path.join(dest, name)
+    std.sys.Fs.make_dir_all((std.path.parent_view(path) ?? dest).clone())?
+    std.sys.Fs.write(path, bytes.to_vec())?
+}
+
+fn stays_inside(name: str) -> bool {
+    if name == "" || name.starts_with("/") || name.contains("\\") { return false }
+    for part in name.split("/") {
+        if part == ".." { return false }
+    }
+    true
+}

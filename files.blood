@@ -1,0 +1,171 @@
+/// Chooses the files to count.
+namespace rloc
+
+struct FileEntry {
+    path: str
+    /// The path below the root it was found in.
+    relative: str
+    language: u64
+}
+
+enum Source { Folders, Git, List { file: str } }
+
+struct Selection {
+    roots: Vec<str>
+    source: Source
+    exclude_dirs: Vec<str>
+    exclude_exts: Vec<str>
+    exclude_langs: Vec<str>
+    include_exts: Vec<str>
+    include_langs: Vec<str>
+    /// Lowercase extension and language index; `.None` for a language that does not exist.
+    forced: Vec<(str, Option<u64>)>
+    match_dir: Option<regex.Matcher>
+    not_match_dir: Vec<regex.Matcher>
+    match_file: Option<regex.Matcher>
+    not_match_file: Vec<regex.Matcher>
+    include_content: Option<regex.Matcher>
+    exclude_content: Option<regex.Matcher>
+    follow_symlinks: bool
+    hidden: bool
+    full_path: bool
+    max_depth: Option<u64>
+    skip_gitignore: bool
+    include_submodules: bool
+    max_bytes: Option<u64>
+}
+
+priv struct Found { path: str, relative: str }
+
+fn select_files(s: Selection, languages: Languages) -> Vec<FileEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let found: Vec<Found> = []
+    match s.source {
+        .List { file } => {
+            let text = try { std.sys.Fs.read_text(file)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+            for line in text.lines() {
+                if line.trim() != "" { found.push(Found { path: line.clone(), relative: line.clone() }) }
+            }
+        }
+        .Git => for root in s.roots {
+            if !git_files(root, s.include_submodules, mut found) { walk_root(root, s, mut found) }
+        }
+        .Folders => for root in s.roots { walk_root(root, s, mut found) }
+    }
+    let entries: Vec<FileEntry> = []
+    for f in found {
+        if s.language_of(f.path, languages) is .Some(language) && s.accepts(f.path) {
+            entries.push(FileEntry { path: f.path.clone(), relative: f.relative.clone(), language })
+        }
+    }
+    entries
+}
+
+/// Lists the files git knows or would add below `root`; false when git cannot.
+priv fn git_files(root: str, submodules: bool, mut found: Vec<Found>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for a in ["ls-files", "-z", "--cached", "--others", "--exclude-standard"] { std.sys.arg(mut cmd, a) }
+    if submodules { std.sys.arg(mut cmd, "--recurse-submodules") }
+    std.sys.in_dir(mut cmd, root)
+    let out = try { std.sys.Process.run(cmd)?.stdout } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => return false }
+    for name in out.split("\0") {
+        if name == "" { continue }
+        found.push(Found { path: if root == "." { name.clone() } else { std.path.join(root, name) }, relative: name.clone() })
+    }
+    true
+}
+
+priv fn walk_root(root: str, s: Selection, mut found: Vec<Found>) needs { std.sys.Fs, std.sys.Env } {
+    let stat = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root))? } catch { std.sys.IoError { .. } => return }
+    if stat.kind is .File {
+        found.push(Found { path: root.clone(), relative: file_name_of(root) })
+        return
+    }
+    let parents: Vec<std.sys.FileId> = []
+    walk_folder(root, "", 0, s, mut parents, mut found)
+}
+
+/// Walks `folder`, which sits `depth` levels and `prefix` below the root the user gave.
+priv fn walk_folder(
+    folder: str, prefix: str, depth: u64, s: Selection, mut parents: Vec<std.sys.FileId>, mut found: Vec<Found>,
+) needs { std.sys.Fs, std.sys.Env } {
+    let options = walk.Options.new([folder.clone()])
+    options.hidden = s.hidden
+    options.enter_git = true
+    if s.max_depth is .Some(max) {
+        if max <= depth { return }
+        options.max_depth = max - depth
+    }
+    if s.skip_gitignore {
+        options.gitignore = .Never
+        options.ignore.no_ignore_global = true
+        options.ignore.no_ignore_exclude = true
+    } else {
+        options.global_ignore = walk.resolve_global_ignore_env()
+    }
+    for dir in s.exclude_dirs {
+        options.excludes.push(walk.Glob.parse("**/$dir/"))
+        options.excludes.push(walk.Glob.parse("$dir/"))
+    }
+    let w = walk.Walk.new(options)
+    while w.next() is .Some(e) {
+        let relative = if prefix == "" { e.rel.clone() } else { std.path.join(prefix, e.rel) }
+        if e.kind is .File {
+            found.push(Found { path: e.path.clone(), relative })
+        } else if e.kind is .Symlink && s.follow_symlinks {
+            let stat = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(e.path))? } catch { std.sys.IoError { .. } => continue }
+            if stat.kind is .File { found.push(Found { path: e.path.clone(), relative: relative.clone() }) }
+            if stat.kind is .Dir && stat.file_id() is .Some(id) && !parents.contains(id) && !s.exclude_dirs.contains(e.name) {
+                parents.push(id)
+                walk_folder(e.path, relative, depth + e.depth, s, mut parents, mut found)
+                parents.truncate(parents.len() - 1)
+            }
+        }
+    }
+}
+
+priv fn Selection.language_of(s: Selection, path: str, languages: Languages) -> Option<u64> {
+    let extension = std.text.lower(extension_of(path))
+    let detected = languages.detect(path)
+    if extension != "" {
+        for (forced, language) in s.forced {
+            if forced == extension { detected = language }
+        }
+    }
+    let .Some(index) = detected else { return .None }
+    let name = languages.all[index].name
+    if s.include_langs.len() > 0 && !contains_ignoring_case(s.include_langs, name) { return .None }
+    if contains_ignoring_case(s.exclude_langs, name) { return .None }
+    .Some(index)
+}
+
+priv fn Selection.accepts(s: Selection, path: str) -> bool needs { std.sys.Fs } {
+    if s.max_bytes is .Some(max) {
+        let size = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.len } catch { std.sys.IoError { .. } => 0 }
+        if size > max { return false }
+    }
+    let extension = extension_of(path)
+    if s.include_exts.len() > 0 && !contains_ignoring_case(s.include_exts, extension) { return false }
+    if extension != "" && contains_ignoring_case(s.exclude_exts, extension) { return false }
+
+    let name = if s.full_path { path.clone() } else { file_name_of(path) }
+    let folder: str = (std.path.parent_view(path) ?? "").to_owned()
+    let folder_name = if s.full_path { folder.clone() } else { file_name_of(folder) }
+    if s.match_file is .Some(m) && !regex.is_match(m, name) { return false }
+    if s.match_dir is .Some(m) && !regex.is_match(m, folder) { return false }
+    for m in s.not_match_file { if regex.is_match(m, name) { return false } }
+    for m in s.not_match_dir { if regex.is_match(m, folder_name) { return false } }
+
+    if s.include_content is .None && s.exclude_content is .None { return true }
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
+    if s.include_content is .Some(m) && !regex.is_match(m, text) { return false }
+    if s.exclude_content is .Some(m) && regex.is_match(m, text) { return false }
+    true
+}
+
+priv fn contains_ignoring_case(names: Vec<str>, wanted: str) -> bool {
+    let lower = std.text.ascii_lower_str(wanted)
+    for n in names {
+        if std.text.ascii_lower_str(n) == lower { return true }
+    }
+    false
+}

@@ -1,0 +1,163 @@
+/// Behaviour shared with the Rust version, and the cases where this one differs on purpose.
+namespace rloc
+
+priv fn count_as(name: str, text: str) -> Counts {
+    let languages = Languages.built_in()
+    count_lines(text, languages.all[languages.find(name) ?? 0])
+}
+
+priv fn default_selection(root: str) -> Selection {
+    Selection {
+        roots: [root.clone()], source: .Folders, exclude_dirs: ["node_modules", ".git"], exclude_exts: [], exclude_langs: [],
+        include_exts: [], include_langs: [], forced: [], match_dir: .None, not_match_dir: [], match_file: .None,
+        not_match_file: [], include_content: .None, exclude_content: .None, follow_symlinks: false, hidden: false,
+        full_path: false, max_depth: .None, skip_gitignore: false, include_submodules: false, max_bytes: .None,
+    }
+}
+
+priv fn write_all(root: str, files: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (name, text) in files {
+        let path = std.path.join(root, name)
+        std.sys.Fs.make_dir_all((std.path.parent_view(path) ?? root).to_owned())?
+        let bytes: [u8] = text
+        std.sys.Fs.write(path, bytes.to_vec())?
+    }
+}
+
+/// The selected files as `relative=Language`, sorted and joined by spaces.
+priv fn selected(s: Selection) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let languages = Languages.built_in()
+    let out: Vec<str> = []
+    for f in select_files(s, languages) { out.push("${f.relative}=${languages.all[f.language].name}") }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+test "languages are found by extension and by file name" {
+    let languages = Languages.built_in()
+    let cases = [
+        ("test.rs", "Rust"), ("a/test.tsx", "TSX"), ("test.h", "C Header"), ("test.yml", "YAML"), ("test.kt", "Kotlin"),
+        ("x/Makefile", "Makefile"), ("Dockerfile", "Dockerfile"), ("CMakeLists.txt", "CMake"), (".zshrc", "Zsh"),
+        ("Form.Designer.cs", "C# Generated"), ("a.g.cs", "C# Generated"), ("a.cs", "C#"),
+    ]
+    for (path, name) in cases {
+        let found = languages.detect(path)
+        assert found is .Some(_)
+        if found is .Some(i) { assert languages.all[i].name == name }
+    }
+    assert languages.detect("notes.unknown") is .None
+    assert languages.detect("LICENSE") is .None
+    assert languages.find("typeSCRIPT") is .Some(_)
+}
+
+test "every extension and file name has a language" {
+    let languages = Languages.built_in()
+    for i in 0..EXTENSIONS.len() {
+        let (_, name) = EXTENSIONS[i]
+        assert languages.find(name) is .Some(_)
+    }
+    for i in 0..FILE_NAMES.len() {
+        let (_, name) = FILE_NAMES[i]
+        assert languages.find(name) is .Some(_)
+    }
+}
+
+test "lines are code, comments or blanks" {
+    assert count_as("Rust", "let x = 5;\n// c\n\nlet y = 1; // c\n/* b */\n") == Counts { code: 2, comments: 2, blanks: 1 }
+    assert count_as("Rust", "/* a /* b */\n\nstill */ x\n") == Counts { code: 1, comments: 2, blanks: 0 }
+    assert count_as("C", "/* a /* b */ x\n") == Counts { code: 1, comments: 0, blanks: 0 }
+    assert count_as("Rust", "let s = \"/* no\";\nlet t = 1;") == Counts { code: 2, comments: 0, blanks: 0 }
+    assert count_as("Rust", "\"a\\\" // still a string\"") == Counts { code: 1, comments: 0, blanks: 0 }
+    assert count_as("JSON", "{\n\n}") == Counts { code: 2, comments: 0, blanks: 1 }
+    assert count_as("Python", "\u{a0}\u{3000}\n\u{a0}# c\r\n") == Counts { code: 0, comments: 1, blanks: 1 }
+}
+
+test "binary files and broken lines are not counted" {
+    let languages = Languages.built_in()
+    let rust = languages.all[languages.find("Rust") ?? 0]
+    assert count_lines(b"a\x00\x00\x00b\n", rust) == Counts {}
+    assert count_lines(b"a\n\xff\nb\n", rust) == Counts { code: 2 }
+}
+
+test "folders are searched with ignore rules" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_all(t.path(), [
+            ("main.rs", "x"), ("app.tsx", "x"), ("a.py", "x"), ("node_modules/lib.js", "x"), (".hidden/h.rs", "x"),
+            ("sub/deep.rs", "x"), (".ignore", "skipped.rs\n"), ("skipped.rs", "x"), ("readme.unknown", "x"),
+        ])?
+        let s = default_selection(t.path())
+        assert selected(s) == "a.py=Python app.tsx=TSX main.rs=Rust sub/deep.rs=Rust"
+        s.max_depth = .Some(1)
+        assert selected(s) == "a.py=Python app.tsx=TSX main.rs=Rust"
+        s.include_langs = ["rust"]
+        assert selected(s) == "main.rs=Rust"
+        s.include_langs = []
+        s.exclude_exts = ["PY", "rs"]
+        s.forced = [("tsx", Languages.built_in().find("typescript"))]
+        assert selected(s) == "app.tsx=TypeScript"
+        s.forced = [("tsx", .None)]
+        assert selected(s) == ""
+    }
+}
+
+priv fn rust_file(path: str, code: u64) -> Counted {
+    Counted { path: path.clone(), relative: path.clone(), language: "Rust", counts: Counts { code } }
+}
+
+test "files with the same name in different folders are compared separately" {
+    let text = render_diff([rust_file("p/mod.rs", 2), rust_file("q/mod.rs", 1)], [rust_file("p/mod.rs", 2), rust_file("q/mod.rs", 5)])
+    assert text.contains("SUM                     2          1          -          -")
+}
+
+test "stripping keeps strings that look like comments" {
+    let languages = Languages.built_in()
+    let rust = languages.all[languages.find("Rust") ?? 0]
+    let text = "// top\nlet u = \"http://a.se\"; // site\n\nlet v = 1;\n"
+    assert strip(text, rust, .Code) == "let u = \"http://a.se\";\n\nlet v = 1;\n"
+    assert strip(text, rust, .Comments) == "// top\n// site\n\n"
+}
+
+test "archive members cannot leave the folder" {
+    assert stays_inside("a/b.rs")
+    assert stays_inside("a/..b.rs")
+    for name in ["../a.rs", "a/../../b.rs", "/etc/x.rs", "", "a\\..\\b.rs"] { assert !stays_inside(name) }
+}
+
+test "language definitions come from YAML" {
+    let languages = Languages.built_in()
+    languages.add_definitions("MyLang:\n  extensions: [rs, My]\n  line_comments: [\"##\"]\n")?
+    if languages.detect("a.rs") is .Some(i) { assert languages.all[i].name == "MyLang" }
+    let my = languages.all[languages.find("MyLang") ?? 0]
+    assert count_lines(b"## c\nx\n", my) == Counts { code: 1, comments: 1 }
+    let refused = try { languages.add_definitions("A: {}")?; false } catch { BadDefinition { .. } => true }
+    assert refused
+}
+
+priv fn sample_layout(format: Format) -> Layout {
+    Layout {
+        format, by_file: false, by_file_by_lang: false, hide_rate: true, sort: .Code, show_total: false,
+        csv_delimiter: ",", by_percent: false, cutoff: .None, styled: false,
+    }
+}
+
+priv fn sample_summary() -> Summary {
+    Summary.new([
+        Counted { path: "a, b.rs", relative: "a, b.rs", language: "Rust", counts: Counts { code: 100, comments: 20, blanks: 10 } },
+        Counted { path: "c.py", relative: "c.py", language: "Python", counts: Counts { code: 30, comments: 5, blanks: 3 } },
+    ], 0.5)
+}
+
+test "reports hold every language and the sum" {
+    let s = sample_summary()
+    assert render(s, sample_layout(.Csv)) == "Language,Files,Blank,Comment,Code\nRust,1,10,20,100\nPython,1,3,5,30\nSUM,2,13,25,130\n"
+    let json = std.json.Value.parse(render(s, sample_layout(.Json)))?
+    for key in ["Rust", "SUM", "header"] { assert json.get_view(key) is .Some(_) }
+    let by_file = sample_layout(.Csv)
+    by_file.by_file = true
+    assert render(s, by_file).contains("\"a, b.rs\",Rust,10,20,100\n")
+    let joined = sample_layout(.Csv)
+    joined.cutoff = .Some(2)
+    assert render(s, joined).contains("Other,2,13,25,130\n")
+}

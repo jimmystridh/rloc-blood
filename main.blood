@@ -1,0 +1,451 @@
+/// `rloc`: counts lines of code, comments and blanks. The command line.
+namespace rloc
+
+const VERSION: str = "rloc 0.2.0"
+
+@derive(cli.Command)
+priv struct Args {
+    @cli.Command(positional: true, value_name: "PATH", help: "files or directories to analyze (default: .)")
+    paths: Vec<str>
+    @cli.Command(value_name: "PATH", help: "compare against another set of files or directories")
+    diff: Option<str>
+    @cli.Command(help: "report results for every source file")
+    by_file: bool
+    @cli.Command(help: "report by file and by language")
+    by_file_by_lang: bool
+    @cli.Command(value_name: "FORMAT", help: "output format: table, json, csv, yaml, md, sql or xml")
+    format: Option<str>
+    @cli.Command(help: "write results as JSON")
+    json: bool
+    @cli.Command(help: "write results as CSV")
+    csv: bool
+    @cli.Command(value_name: "C", default: ",", help: "use character C as the CSV delimiter")
+    csv_delimiter: str
+    @cli.Command(help: "write results as YAML")
+    yaml: bool
+    @cli.Command(help: "write results as Markdown")
+    md: bool
+    @cli.Command(help: "write results as SQL CREATE and INSERT statements")
+    sql: bool
+    @cli.Command(help: "write results as XML")
+    xml: bool
+    @cli.Command(value_name: "DIR", help: "exclude directories matching these names")
+    exclude_dir: Vec<str>
+    @cli.Command(value_name: "EXT", help: "exclude files with these extensions")
+    exclude_ext: Vec<str>
+    @cli.Command(value_name: "LANG", help: "exclude these languages")
+    exclude_lang: Vec<str>
+    @cli.Command(value_name: "EXT", help: "only count files with these extensions")
+    include_ext: Vec<str>
+    @cli.Command(value_name: "LANG", help: "only count these languages")
+    include_lang: Vec<str>
+    @cli.Command(value_name: "LANG,EXT", help: "treat files with extension EXT as language LANG (such as Rust,txt)")
+    force_lang: Vec<str>
+    @cli.Command(value_name: "REGEX", help: "only count files in directories matching the regex")
+    match_d: Option<str>
+    @cli.Command(value_name: "REGEX", help: "exclude directories matching the regex")
+    not_match_d: Vec<str>
+    @cli.Command(value_name: "REGEX", help: "only count files matching the regex")
+    match_f: Option<str>
+    @cli.Command(value_name: "REGEX", help: "exclude files matching the regex")
+    not_match_f: Vec<str>
+    @cli.Command(value_name: "REGEX", help: "only count files whose content matches the regex")
+    include_content: Option<str>
+    @cli.Command(value_name: "REGEX", help: "exclude files whose content matches the regex")
+    exclude_content: Option<str>
+    @cli.Command(help: "use the full path in regex matching")
+    fullpath: bool
+    @cli.Command(value_name: "VCS", help: "use version control to find files: auto, git or none")
+    vcs: Option<str>
+    @cli.Command(value_name: "VCS", help: "synonym for --vcs")
+    files_from: Option<str>
+    @cli.Command(help: "follow symbolic links")
+    follow_symlinks: bool
+    @cli.Command(help: "count the files inside archives given as PATH (zip, tar, tar.gz)")
+    extract_archives: bool
+    @cli.Command(help: "include hidden files and directories")
+    hidden: bool
+    @cli.Command(help: "disable default directory exclusions (node_modules, target, etc.)")
+    no_ignore: bool
+    @cli.Command(help: "don't respect .gitignore files")
+    skip_gitignore: bool
+    @cli.Command(help: "count duplicate files every time")
+    skip_uniqueness: bool
+    @cli.Command(help: "include files in git submodules (with --vcs git)")
+    include_submodules: bool
+    @cli.Command(value_name: "FILE", help: "read file paths from FILE (one per line)")
+    list_file: Option<str>
+    @cli.Command(value_name: "N", help: "maximum directory depth")
+    max_depth: Option<u64>
+    @cli.Command(help: "do not recurse into subdirectories")
+    no_recurse: bool
+    @cli.Command(value_name: "MB", help: "skip files larger than MB megabytes")
+    max_file_size: Option<u64>
+    @cli.Command(value_name: "KEY", default: "code", help: "sort by language, files, code, comments, blanks or total")
+    sort: str
+    @cli.Command(value_name: "N", help: "join languages with fewer than N files into 'Other'")
+    summary_cutoff: Option<u64>
+    @cli.Command(help: "do not show rate statistics")
+    hide_rate: bool
+    @cli.Command(help: "show counts as percentages of column totals")
+    by_percent: bool
+    @cli.Command(help: "suppress messages")
+    quiet: bool
+    @cli.Command(short: "v", help: "report files that cannot be read")
+    verbose: bool
+    @cli.Command(value_name: "FILE", help: "write output to FILE")
+    out: Option<str>
+    @cli.Command(value_name: "FILE", help: "synonym for --out")
+    report_file: Option<str>
+    @cli.Command(help: "show an extra column with total lines")
+    show_total: bool
+    @cli.Command(help: "print all known languages and exit")
+    show_lang: bool
+    @cli.Command(help: "print all known file extensions and exit")
+    show_ext: bool
+    @cli.Command(value_name: "FILE", help: "load language definitions from a YAML file")
+    read_lang_def: Option<str>
+    @cli.Command(value_name: "EXT", help: "write files with comments removed to <file>.<EXT>")
+    strip_comments: Option<str>
+    @cli.Command(value_name: "EXT", help: "write files with only comments kept to <file>.<EXT>")
+    strip_code: Option<str>
+    @cli.Command(value_name: "FILE", help: "read and sum JSON reports")
+    sum_reports: Vec<str>
+    @cli.Command(value_name: "N", default: "0", help: "number of threads (0 = auto)")
+    threads: u64
+}
+
+priv const DEFAULT_EXCLUDES: [str; 15] = [
+    ".git", ".svn", ".hg", "node_modules", "target", "vendor", "dist", "build", "__pycache__", ".tox", ".eggs",
+    "venv", ".venv", "env", ".env",
+]
+
+priv struct Failure { message: str }
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.os.Argv, std.os.Libc, std.tasks.PoolTasks,
+    } {
+        std.sys.Process.ignore_sigpipe()
+        try {
+            run(cli.parse_versioned<Args>("rloc", VERSION, std.os.args())?)?
+            0
+        } catch {
+            Failure { message } => { std.sys.Stdio.eprintln("error: $message"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("error: $path: $kind"); 1 }
+            usage => cli.report(usage)
+        }
+    }
+}
+
+priv fn print(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?
+}
+
+priv fn run(args: Args) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks
+} fails { Failure, std.sys.IoError } {
+    let languages = Languages.built_in()
+    if args.show_lang { return print(language_list(languages))? }
+    if args.show_ext { return print(extension_list(languages))? }
+    if args.read_lang_def is .Some(file) {
+        let definitions = read_text(file)?
+        languages.add_definitions(definitions) catch {
+            BadDefinition { message } => fail Failure { message: "Failed to parse $file: $message" }
+        }
+    }
+    if args.sum_reports.len() > 0 { return print(sum_reports(args.sum_reports)?)? }
+
+    let selection = parse_selection(args, languages)?
+    if args.strip_comments is .Some(ending) { return strip_files(selection, languages, .Code, ending, args) }
+    if args.strip_code is .Some(ending) { return strip_files(selection, languages, .Comments, ending, args) }
+    if args.diff is .Some(other) {
+        let before = count_files(select_files(selection, languages), languages, false, args)
+        selection.roots = [other.clone()]
+        let after = count_files(select_files(selection, languages), languages, false, args)
+        return print(render_diff(before, after))?
+    }
+    let layout = parse_layout(args)?
+    let timer = std.time.Timer.start()
+    if args.extract_archives {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        unpack_all(folder.path(), mut selection, args.verbose)
+        report(selection, languages, layout, timer, args)?
+    } else {
+        report(selection, languages, layout, timer, args)?
+    }
+}
+
+priv fn report(selection: Selection, languages: Languages, layout: Layout, timer: std.time.Timer, args: Args) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks
+} fails { std.sys.IoError } {
+    let files = select_files(selection, languages)
+    if files.len() == 0 {
+        if !args.quiet { std.sys.Stdio.eprintln("No source files found.") }
+        return
+    }
+    let counted = count_files(files, languages, !args.skip_uniqueness, args)
+    let summary = Summary.new(move counted, timer.elapsed_ns().to_f64() / 1000000000.0)
+    match args.out {
+        .Some(file) => write_text(file, render(summary, layout))?
+        .None => match args.report_file {
+            .Some(file) => write_text(file, render(summary, layout))?
+            .None => print(render(summary, Layout { styled: std.sys.Stdio.is_tty(1), ..layout.clone() }))?
+        }
+    }
+}
+
+priv fn write_text(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: [u8] = text
+    std.sys.Fs.write(file, bytes.to_vec())?
+}
+
+priv fn read_text(file: str) -> str needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "Failed to read $file: $kind" }
+        std.Malformed { .. } => fail Failure { message: "Failed to read $file: not UTF-8" }
+    }
+}
+
+priv struct Outcome { index: u64, counts: Counts, hash: u64, problem: Option<str> }
+
+priv const CLAIM: u64 = 16
+
+/// Counts `files` in parallel, in their given order, leaving out empty files and, when `unique`,
+/// every later copy of the same content.
+priv fn count_files(files: Vec<FileEntry>, languages: Languages, unique: bool, args: Args) -> Vec<Counted>
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+    let workers = if args.threads > 0 { args.threads } else { std.num.max<u64>(std.os.cpu_count(), 1) }
+    let next = std.sync.Atomic.new<u64>(0)
+    let parts = std.tasks.run_workers<Vec<Outcome>>(std.num.min<u64>(workers, files.len()), { _ =>
+        let done: Vec<Outcome> = []
+        let buffer = std.bytes.Bytes.new()
+        loop {
+            let from = next.fetch_add(CLAIM, .Relaxed)
+            if from >= files.len() { break }
+            for i in from..std.num.min<u64>(from + CLAIM, files.len()) {
+                done.push(count_file(i, files[i], languages, unique, mut buffer))
+            }
+        }
+        done
+    })
+    let outcomes: Vec<Option<Outcome>> = []
+    for f in files { outcomes.push(.None) }
+    for part in move parts {
+        for o in move part {
+            let i = o.index
+            outcomes[i] = .Some(move o)
+        }
+    }
+
+    let seen: Set<u64> = Set.new()
+    let counted: Vec<Counted> = []
+    for i in 0..files.len() {
+        let .Some(o) = outcomes[i] else { continue }
+        if o.problem is .Some(problem) {
+            if args.verbose { std.sys.Stdio.eprintln("warning: ${files[i].path}: $problem") }
+            continue
+        }
+        if (unique && !seen.insert(o.hash)) || o.counts.total() == 0 { continue }
+        counted.push(Counted {
+            path: files[i].path.clone(), relative: files[i].relative.clone(),
+            language: languages.all[files[i].language].name.clone(), counts: o.counts,
+        })
+    }
+    counted
+}
+
+priv fn count_file(index: u64, file: FileEntry, languages: Languages, hashed: bool, mut buffer: std.bytes.Bytes) -> Outcome
+    needs { std.sys.Fs } {
+    buffer.truncate(0)
+    try { std.sys.Fs.read_into(file.path, mut buffer)? } catch {
+        std.sys.IoError { kind, .. } => return Outcome { index, counts: Counts {}, hash: 0, problem: .Some("$kind") }
+    }
+    let src = buffer.view_of()
+    Outcome {
+        index, counts: count_lines(src, languages.all[file.language]),
+        hash: if hashed { std.hash.wyhash(src, 0) } else { 0 }, problem: .None,
+    }
+}
+
+priv fn unpack_all(folder: str, mut selection: Selection, verbose: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let unpacked: Vec<str> = []
+    for root in selection.roots {
+        if !is_archive(root) { continue }
+        let dest = std.path.join(folder, "${unpacked.len()}-${file_name_of(root)}")
+        try {
+            std.sys.Fs.make_dir_all(dest)?
+            unpack(root, dest)?
+        } catch {
+            BadArchive { message } => { if verbose { std.sys.Stdio.eprintln("warning: $root: $message") } }
+            std.sys.IoError { kind, .. } => { if verbose { std.sys.Stdio.eprintln("warning: $root: $kind") } }
+        }
+        unpacked.push(move dest)
+    }
+    for dest in move unpacked { selection.roots.push(move dest) }
+}
+
+priv fn strip_files(selection: Selection, languages: Languages, keep: Keep, ending: str, args: Args)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let processed: u64 = 0
+    let errors: u64 = 0
+    for f in select_files(selection, languages) {
+        try {
+            write_text("${f.path}.$ending", strip(read_text(f.path)?, languages.all[f.language], keep))?
+            processed += 1
+            if args.verbose { std.sys.Stdio.eprintln("Stripped: ${f.path}") }
+        } catch {
+            Failure { message } => {
+                errors += 1
+                if args.verbose { std.sys.Stdio.eprintln("Error: $message") }
+            }
+            std.sys.IoError { path, kind } => {
+                errors += 1
+                if args.verbose { std.sys.Stdio.eprintln("Error stripping $path: $kind") }
+            }
+        }
+    }
+    if !args.quiet { std.sys.Stdio.eprintln("Processed $processed files ($errors errors)") }
+}
+
+/// Adds up JSON reports written by `--json`.
+priv fn sum_reports(paths: Vec<str>) -> str needs { std.sys.Fs } fails { Failure } {
+    let rows: Vec<Row> = []
+    let sum = Row { name: "SUM", files: 0, counts: Counts {} }
+    for path in paths {
+        let text = read_text(path)?
+        let report = std.json.Value.parse(text) catch {
+            std.json.Bad { at, .. } => fail Failure { message: "Failed to parse $path: invalid JSON at byte $at" }
+        }
+        let .Object { keys, values } = report else { fail Failure { message: "Failed to parse $path: not a report" } }
+        for i in 0..keys.len() {
+            let name = keys.get(i)
+            if name == "header" { continue }
+            let .Some(row) = read_row(name, values.get(i)) else {
+                fail Failure { message: "Failed to parse $path: bad counts for '$name'" }
+            }
+            if name == "SUM" { add_row(row, mut sum) } else { merge_row(move row, mut rows) }
+        }
+    }
+    rows.sort_by { a, b => b.counts.code.cmp(a.counts.code).then(a.name.cmp(b.name)) }
+    let out = "{\n"
+    push_json_rows(rows, sum, mut out)
+    out
+}
+
+priv fn read_row(name: str, v: std.json.Value) -> Option<Row> {
+    let .Some(files) = read_count(v, "nFiles") else { return .None }
+    let .Some(blanks) = read_count(v, "blank") else { return .None }
+    let .Some(comments) = read_count(v, "comment") else { return .None }
+    let .Some(code) = read_count(v, "code") else { return .None }
+    .Some(Row { name: name.clone(), files, counts: Counts { code, comments, blanks } })
+}
+
+priv fn read_count(v: std.json.Value, key: str) -> Option<u64> { (v.get(key) ?? .Null).as_u64() }
+
+priv fn add_row(row: Row, mut into: Row) {
+    into.files += row.files
+    into.counts.add(row.counts)
+}
+
+priv fn merge_row(move row: Row, mut rows: Vec<Row>) {
+    for i in 0..rows.len() {
+        if rows[i].name == row.name { return add_row(row, mut rows[i]) }
+    }
+    rows.push(move row)
+}
+
+priv fn language_list(languages: Languages) -> str {
+    let rows: Vec<Vec<str>> = []
+    for l in languages.all {
+        let start = if l.block_start == "" { "-" } else { l.block_start.clone() }
+        let end = if l.block_end == "" { "-" } else { l.block_end.clone() }
+        rows.push([l.name.clone(), std.text.join(l.line, ", "), start, end, if l.nested { "yes" } else { "no" }])
+    }
+    rows.sort_by { a, b => a[0].cmp(b[0]) }
+    grid(["Language", "Line Comments", "Block Start", "Block End", "Nested"], rows, false, false)
+}
+
+priv fn extension_list(languages: Languages) -> str {
+    let rows: Vec<Vec<str>> = []
+    for i in 0..EXTENSIONS.len() {
+        let (extension, name) = EXTENSIONS[i]
+        rows.push([extension.clone(), name.clone()])
+    }
+    rows.sort_by { a, b => a[0].cmp(b[0]) }
+    grid(["Extension", "Language"], rows, false, false)
+}
+
+priv fn parse_layout(args: Args) -> Layout fails { Failure } {
+    let named = args.format ?? "table"
+    let format: Format = if args.json { .Json } else if args.csv { .Csv } else if args.yaml { .Yaml }
+        else if args.md { .Markdown } else if args.sql { .Sql } else if args.xml { .Xml }
+        else if named == "table" { .Table } else if named == "json" { .Json } else if named == "csv" { .Csv }
+        else if named == "yaml" { .Yaml } else if named == "md" { .Markdown } else if named == "sql" { .Sql }
+        else if named == "xml" { .Xml }
+        else { fail Failure { message: "invalid --format '$named'" } }
+    let key = args.sort
+    let sort: SortKey = if key == "code" { .Code } else if key == "language" { .Language } else if key == "files" { .Files }
+        else if key == "comments" { .Comments } else if key == "blanks" { .Blanks } else if key == "total" { .Total }
+        else { fail Failure { message: "invalid --sort '$key'" } }
+    if args.csv_delimiter.len() != 1 { fail Failure { message: "--csv-delimiter must be one ASCII character" } }
+    Layout {
+        format, sort, by_file: args.by_file, by_file_by_lang: args.by_file_by_lang, hide_rate: args.hide_rate,
+        show_total: args.show_total, csv_delimiter: args.csv_delimiter.clone(), by_percent: args.by_percent,
+        cutoff: args.summary_cutoff, styled: false,
+    }
+}
+
+priv fn parse_selection(args: Args, languages: Languages) -> Selection needs { std.sys.Fs } fails { Failure } {
+    let forced: Vec<(str, Option<u64>)> = []
+    for spec in args.force_lang {
+        let comma = spec.find(",") catch {
+            std.NotFound {} => fail Failure { message: "Invalid --force-lang format '$spec', expected LANG,EXT" }
+        }
+        forced.push((std.text.lower(spec[(comma + 1)..]), languages.find(spec[..comma])))
+    }
+    let exclude_dirs: Vec<str> = []
+    if !args.no_ignore { for d in DEFAULT_EXCLUDES { exclude_dirs.push(d.clone()) } }
+    for d in args.exclude_dir { exclude_dirs.push(d.clone()) }
+    Selection {
+        roots: if args.paths.len() == 0 { ["."] } else { args.paths.clone() },
+        source: parse_source(args)?,
+        exclude_dirs, exclude_exts: args.exclude_ext.clone(), exclude_langs: args.exclude_lang.clone(),
+        include_exts: args.include_ext.clone(), include_langs: args.include_lang.clone(), forced,
+        match_dir: optional_pattern("--match-d", args.match_d)?, not_match_dir: patterns("--not-match-d", args.not_match_d)?,
+        match_file: optional_pattern("--match-f", args.match_f)?, not_match_file: patterns("--not-match-f", args.not_match_f)?,
+        include_content: optional_pattern("--include-content", args.include_content)?,
+        exclude_content: optional_pattern("--exclude-content", args.exclude_content)?,
+        follow_symlinks: args.follow_symlinks, hidden: args.hidden, full_path: args.fullpath,
+        max_depth: if args.no_recurse { .Some(1) } else { args.max_depth },
+        skip_gitignore: args.skip_gitignore, include_submodules: args.include_submodules,
+        max_bytes: if args.max_file_size is .Some(mb) { .Some(mb * 1048576) } else { .None },
+    }
+}
+
+priv fn parse_source(args: Args) -> Source needs { std.sys.Fs } fails { Failure } {
+    if args.list_file is .Some(file) { return .List { file: file.clone() } }
+    let name = args.vcs ?? (args.files_from ?? "none")
+    if name == "none" { return .Folders }
+    if name == "git" { return .Git }
+    if name != "auto" { fail Failure { message: "invalid --vcs '$name': use auto, git or none" } }
+    if (std.sys.Fs.exists(".git") catch { std.sys.IoError { .. } => false }) { .Git } else { .Folders }
+}
+
+priv fn pattern(flag: str, text: str) -> regex.Matcher fails { Failure } {
+    regex.Matcher.compile(text, regex.CompileOptions { ucp: true }) catch {
+        regex.Refused { .. } => fail Failure { message: "Invalid $flag regex: $text" }
+    }
+}
+
+priv fn optional_pattern(flag: str, text: Option<str>) -> Option<regex.Matcher> fails { Failure } {
+    if text is .Some(t) { .Some(pattern(flag, t)?) } else { .None }
+}
+
+priv fn patterns(flag: str, texts: Vec<str>) -> Vec<regex.Matcher> fails { Failure } {
+    let out: Vec<regex.Matcher> = []
+    for t in texts { out.push(pattern(flag, t)?) }
+    out
+}

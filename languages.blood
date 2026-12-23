@@ -1,0 +1,128 @@
+/// Finds the language of a file from its name.
+namespace rloc
+
+struct Language {
+    name: str
+    line: Vec<str>
+    /// Empty when the language has no block comments.
+    block_start: str
+    block_end: str
+    nested: bool
+    /// The quote characters that open a one-line string.
+    quotes: str
+    /// For each byte, whether it can open a comment or a string.
+    opens: Vec<bool>
+}
+
+fn Language.new(name: str, line: Vec<str>, block_start: str, block_end: str, nested: bool, quotes: str) -> Language {
+    let opens = Vec.filled<bool>(256, false)
+    for marker in line { mark_first_byte(marker, mut opens) }
+    mark_first_byte(block_start, mut opens)
+    let q: [u8] = quotes
+    for b in q { opens[b.to_u64()] = true }
+    Language {
+        name: name.clone(), line: line.clone(), block_start: block_start.clone(), block_end: block_end.clone(),
+        nested, quotes: quotes.clone(), opens,
+    }
+}
+
+priv fn mark_first_byte(marker: str, mut opens: Vec<bool>) {
+    let m: [u8] = marker
+    if m.len() > 0 { opens[m[0].to_u64()] = true }
+}
+
+/// Every known language; other code refers to one by its index in `all`.
+struct Languages {
+    all: Vec<Language>
+    extensions: Map<str, u64>
+    file_names: Map<str, u64>
+    /// Lowercase extensions from `--read-lang-def`, which win over everything built in.
+    custom: Map<str, u64>
+}
+
+fn Languages.built_in() -> Languages {
+    let l = Languages { all: [], extensions: Map.new(), file_names: Map.new(), custom: Map.new() }
+    let index: Map<str, u64> = Map.new()
+    for i in 0..BUILT_IN.len() {
+        let b = BUILT_IN[i]
+        let line: Vec<str> = if b.line == "" { [] } else { b.line.split(" ") }
+        l.all.push(Language.new(b.name, line, b.block_start, b.block_end, b.nested, b.quotes))
+        index.insert(b.name.clone(), i)
+    }
+    for i in 0..EXTENSIONS.len() {
+        let (extension, name) = EXTENSIONS[i]
+        l.extensions.insert(extension.clone(), index.lookup(name) ?? 0)
+    }
+    for i in 0..FILE_NAMES.len() {
+        let (file_name, name) = FILE_NAMES[i]
+        l.file_names.insert(file_name.clone(), index.lookup(name) ?? 0)
+    }
+    l
+}
+
+fn Languages.find(l: Languages, name: str) -> Option<u64> {
+    let wanted = std.text.ascii_lower_str(name)
+    for i in 0..l.all.len() {
+        if std.text.ascii_lower_str(l.all[i].name) == wanted { return .Some(i) }
+    }
+    .None
+}
+
+fn Languages.detect(l: Languages, path: str) -> Option<u64> {
+    let extension = extension_of(path)
+    if l.custom.len() > 0 && extension != "" && l.custom.lookup(std.text.lower(extension)) is .Some(i) { return .Some(i) }
+    let file_name = file_name_of(path)
+    if l.file_names.lookup(file_name) is .Some(i) { return .Some(i) }
+    let lower = std.text.ascii_lower_str(file_name)
+    if lower.ends_with(".g.cs") || lower.ends_with(".designer.cs") { return l.find("C# Generated") }
+    if extension == "" { return .None }
+    l.extensions.lookup(extension)
+}
+
+/// The text after the last dot of the file name, or an empty string.
+fn extension_of(path: str) -> str { (std.path.extension_view(path) ?? "").clone() }
+
+fn file_name_of(path: str) -> str { (std.path.file_name_view(path) ?? "").clone() }
+
+struct BadDefinition { message: str }
+
+/// Adds the languages in a YAML file such as `MyLang: { extensions: [my], line_comments: ["#"] }`.
+fn Languages.add_definitions(mut l: Languages, text: str) fails { BadDefinition } {
+    let doc = yaml.parse(text) catch { yaml.Error { .. } => fail BadDefinition { message: "invalid YAML" } }
+    let .Some(root) = doc.root_id() else { return }
+    let next = doc.first_child(root)
+    while next is .Some(key) {
+        let .Some(body) = doc.next_child(root, key) else { break }
+        let name = doc.as_str(key) ?? ""
+        let extensions = yaml_strings(doc, body, "extensions")
+        if name == "" || extensions.len() == 0 {
+            fail BadDefinition { message: "language '$name' needs a list of extensions" }
+        }
+        let quotes = if doc.get(body, "string_delimiters") is .Some(_) {
+            std.text.join(yaml_strings(doc, body, "string_delimiters"), "")
+        } else { "\"'" }
+        let nested = if doc.get(body, "nested_comments") is .Some(id) { doc.as_bool(id) ?? false } else { false }
+        for e in extensions { l.custom.insert(std.text.lower(e), l.all.len()) }
+        l.all.push(Language.new(
+            name, yaml_strings(doc, body, "line_comments"), yaml_text(doc, body, "block_comment_start"),
+            yaml_text(doc, body, "block_comment_end"), nested, quotes,
+        ))
+        next = doc.next_child(root, body)
+    }
+}
+
+priv fn yaml_text(doc: yaml.Doc, map: yaml.NodeId, key: str) -> str {
+    let .Some(id) = doc.get(map, key) else { return "" }
+    if doc.is_null(id) { "" } else { doc.as_str(id) ?? "" }
+}
+
+priv fn yaml_strings(doc: yaml.Doc, map: yaml.NodeId, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = doc.get(map, key) else { return out }
+    let i: u64 = 0
+    while doc.at(list, i) is .Some(id) {
+        out.push(doc.as_str(id) ?? "")
+        i += 1
+    }
+    out
+}

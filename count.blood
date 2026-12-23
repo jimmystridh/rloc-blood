@@ -1,0 +1,177 @@
+/// Sorts the lines of a file into code, comments and blanks.
+namespace rloc
+
+@derive(Copy, Eq, Show)
+struct Counts { code: u64 = 0, comments: u64 = 0, blanks: u64 = 0 }
+
+fn Counts.total(c: Counts) -> u64 { c.code + c.comments + c.blanks }
+
+fn Counts.add(mut c: Counts, other: Counts) {
+    c.code += other.code
+    c.comments += other.comments
+    c.blanks += other.blanks
+}
+
+@derive(Copy, Eq, Show)
+enum LineKind {
+    Code
+    Comment
+    /// Code and a comment. `comment` is where a line comment starts, or the end of the line.
+    Mixed { comment: u64 }
+}
+
+@derive(Copy)
+struct Span { from: u64, to: u64 }
+
+/// Counts a text file. A binary file has no lines, and a line that is not UTF-8 is not counted.
+fn count_lines(src: [u8], lang: Language) -> Counts {
+    let counts = Counts {}
+    if is_binary(src) { return counts }
+    let valid = std.bytes.is_valid_utf8(src)
+    let depth: u64 = 0
+    let start: u64 = 0
+    while start < src.len() {
+        let end = std.bytes.find_byte(src, start, src.len(), '\n')
+        let line = trim(src, Span { from: start, to: end })
+        if !valid && !std.bytes.is_valid_utf8(src[start..end]) {
+            start = end + 1
+            continue
+        }
+        start = end + 1
+        if line.from == line.to {
+            if depth > 0 { counts.comments += 1 } else { counts.blanks += 1 }
+            continue
+        }
+        match classify(src, line, lang, mut depth) {
+            .Comment => counts.comments += 1
+            .Code | .Mixed { .. } => counts.code += 1
+        }
+    }
+    counts
+}
+
+/// Whether more than a tenth of the first 8 KiB is NUL bytes.
+fn is_binary(src: [u8]) -> bool {
+    let head = std.num.min<u64>(src.len(), 8192)
+    std.bytes.count_byte(src[..head], 0) > std.num.max<u64>(head / 10, 1)
+}
+
+/// Reads one trimmed, non-empty line. `depth` counts the block comments still open around it.
+fn classify(src: [u8], line: Span, lang: Language, mut depth: u64) -> LineKind {
+    let has_code = false
+    let has_comment = depth > 0
+    let at = line.from
+    while at < line.to {
+        if depth > 0 {
+            if starts_with(src, at, line.to, lang.block_end) {
+                depth -= 1
+                at += lang.block_end.len()
+            } else if lang.nested && starts_with(src, at, line.to, lang.block_start) {
+                depth += 1
+                at += lang.block_start.len()
+            } else {
+                at += 1
+            }
+            continue
+        }
+        let b = src[at]
+        if !lang.opens[b.to_u64()] {
+            if !has_code {
+                let skipped = space_len(src, at, line.to)
+                if skipped > 0 {
+                    at += skipped
+                    continue
+                }
+                has_code = true
+            }
+            at += 1
+            continue
+        }
+        if starts_with(src, at, line.to, lang.block_start) {
+            has_comment = true
+            depth = 1
+            at += lang.block_start.len()
+        } else if starts_line_comment(src, at, line.to, lang) {
+            return if has_code { .Mixed { comment: at } } else { .Comment }
+        } else {
+            has_code = true
+            at = if is_quote(b, lang) { string_end(src, at, line.to) } else { at + 1 }
+        }
+    }
+    if !has_comment { .Code } else if has_code { .Mixed { comment: line.to } } else { .Comment }
+}
+
+priv fn starts_line_comment(src: [u8], at: u64, to: u64, lang: Language) -> bool {
+    for marker in lang.line {
+        if starts_with(src, at, to, marker) { return true }
+    }
+    false
+}
+
+priv fn is_quote(b: u8, lang: Language) -> bool {
+    let quotes: [u8] = lang.quotes
+    for q in quotes {
+        if q == b { return true }
+    }
+    false
+}
+
+/// The position after the string that opens at `at`; a string never outlives its line.
+priv fn string_end(src: [u8], at: u64, to: u64) -> u64 {
+    let i = at + 1
+    while i < to {
+        i = std.bytes.find_byte2(src, i, to, src[at], '\\')
+        if i >= to { return to }
+        if src[i] == src[at] { return i + 1 }
+        i += 2
+    }
+    to
+}
+
+priv fn starts_with(src: [u8], at: u64, to: u64, marker: str) -> bool {
+    let m: [u8] = marker
+    if m.len() == 0 || m.len() > to - at || src[at] != m[0] { return false }
+    for i in 1..m.len() {
+        if src[at + i] != m[i] { return false }
+    }
+    true
+}
+
+fn trim(src: [u8], line: Span) -> Span {
+    let from = line.from
+    let to = line.to
+    while from < to {
+        let n = space_len(src, from, to)
+        if n == 0 { break }
+        from += n
+    }
+    while to > from {
+        let n = space_len_before(src, from, to)
+        if n == 0 { break }
+        to -= n
+    }
+    Span { from, to }
+}
+
+/// The length of the Unicode white space character at `at`, or 0.
+priv fn space_len(src: [u8], at: u64, to: u64) -> u64 {
+    let b = src[at]
+    if b == ' ' || (b >= 9 && b <= 13) { return 1 }
+    if b < 0xc2 || at + 1 >= to { return 0 }
+    let c = src[at + 1]
+    if b == 0xc2 { return if c == 0x85 || c == 0xa0 { 2 } else { 0 } }
+    if at + 2 >= to { return 0 }
+    let d = src[at + 2]
+    let is_space = (b == 0xe1 && c == 0x9a && d == 0x80)
+        || (b == 0xe2 && c == 0x80 && ((d >= 0x80 && d <= 0x8a) || d == 0xa8 || d == 0xa9 || d == 0xaf))
+        || (b == 0xe2 && c == 0x81 && d == 0x9f)
+        || (b == 0xe3 && c == 0x80 && d == 0x80)
+    if is_space { 3 } else { 0 }
+}
+
+priv fn space_len_before(src: [u8], from: u64, to: u64) -> u64 {
+    if src[to - 1] < 0x80 { return space_len(src, to - 1, to) }
+    if to - from >= 2 && space_len(src, to - 2, to) == 2 { return 2 }
+    if to - from >= 3 && space_len(src, to - 3, to) == 3 { return 3 }
+    0
+}

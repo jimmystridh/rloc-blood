@@ -1,0 +1,39 @@
+/// Writes copies of source files without their comments, or with nothing but their comments.
+namespace rloc
+
+@derive(Copy)
+enum Keep { Code, Comments }
+
+/// `text` without its comments, or only its comments. Blank lines stay.
+fn strip(text: str, lang: Language, keep: Keep) -> str {
+    let src: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let depth: u64 = 0
+    let start: u64 = 0
+    while start < src.len() {
+        let end = std.bytes.find_byte(src, start, src.len(), '\n')
+        let whole = Span { from: start, to: if end > start && src[end - 1] == '\r' { end - 1 } else { end } }
+        start = end + 1
+        let line = trim(src, whole)
+        if line.from == line.to {
+            out.push_byte('\n')
+            continue
+        }
+        let kept: Option<Span> = match classify(src, line, lang, mut depth) {
+            .Code => if keep is .Code { .Some(whole) } else { .None }
+            .Comment => if keep is .Comments { .Some(whole) } else { .None }
+            .Mixed { comment } => if comment == line.to {
+                if keep is .Code { .Some(whole) } else { .None }
+            } else if keep is .Code {
+                .Some(Span { from: whole.from, to: trim(src, Span { from: whole.from, to: comment }).to })
+            } else {
+                .Some(Span { from: comment, to: whole.to })
+            }
+        }
+        if kept is .Some(s) {
+            out.push_bytes(src[s.from..s.to])
+            out.push_byte('\n')
+        }
+    }
+    out.to_str() ?? ""
+}

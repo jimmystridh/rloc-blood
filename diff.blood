@@ -1,0 +1,79 @@
+/// Compares the code lines of two sets of files.
+namespace rloc
+
+@derive(Copy)
+priv struct Change { same: u64 = 0, modified: u64 = 0, added: u64 = 0, removed: u64 = 0 }
+
+priv fn Change.total(c: Change) -> u64 { c.same + c.modified + c.added + c.removed }
+
+priv struct LanguageChange { name: str, change: Change }
+
+/// Matches files by their path below their root. Files with equal counts are the same.
+fn render_diff(before: Vec<Counted>, after: Vec<Counted>) -> str {
+    let new_counts: Map<str, Counts> = Map.new()
+    for f in after { new_counts.insert(f.relative.clone(), f.counts) }
+    let old_paths: Set<str> = Set.new()
+    let rows: Vec<LanguageChange> = []
+    let sum = Change {}
+    for f in before {
+        old_paths.insert(f.relative.clone())
+        let code = f.counts.code
+        let change = if new_counts.lookup(f.relative) is .Some(new) {
+            if new == f.counts { Change { same: code } } else { Change { modified: code } }
+        } else { Change { removed: code } }
+        add_change(f.language, change, mut rows, mut sum)
+    }
+    for f in after {
+        if !old_paths.contains(f.relative) { add_change(f.language, Change { added: f.counts.code }, mut rows, mut sum) }
+    }
+    rows.sort_by { a, b => b.change.total().cmp(a.change.total()).then(a.name.cmp(b.name)) }
+
+    let out = "\n"
+    let rule = "─".repeat(58)
+    push_diff_row(["Language", "Same", "Modified", "Added", "Removed"], mut out)
+    out.push("$rule\n")
+    for r in rows { push_change(r.name, r.change, mut out) }
+    out.push("$rule\n")
+    push_change("SUM", sum, mut out)
+    out
+}
+
+priv fn add_change(language: str, change: Change, mut rows: Vec<LanguageChange>, mut sum: Change) {
+    merge_change(change, mut sum)
+    for i in 0..rows.len() {
+        if rows[i].name == language {
+            merge_change(change, mut rows[i].change)
+            return
+        }
+    }
+    rows.push(LanguageChange { name: language.clone(), change })
+}
+
+priv fn merge_change(change: Change, mut into: Change) {
+    into.same += change.same
+    into.modified += change.modified
+    into.added += change.added
+    into.removed += change.removed
+}
+
+priv fn push_change(name: str, c: Change, mut out: str) {
+    let cells: Vec<str> = [name.clone()]
+    for n in [c.same, c.modified, c.added, c.removed] { cells.push(if n == 0 { "-" } else { "$n" }) }
+    push_diff_row(cells, mut out)
+}
+
+priv fn push_diff_row(cells: Vec<str>, mut out: str) {
+    out.push(cells[0])
+    push_padding(14, cells[0], mut out)
+    for i in 1..cells.len() {
+        out.push(" ")
+        push_padding(10, cells[i], mut out)
+        out.push(cells[i])
+    }
+    out.push("\n")
+}
+
+fn push_padding(width: u64, text: str, mut out: str) {
+    let used = std.text.str_width(text)
+    if used < width { out.push(" ".repeat(width - used)) }
+}
