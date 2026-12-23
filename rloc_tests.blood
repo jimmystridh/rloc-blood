@@ -38,7 +38,7 @@ test "languages are found by extension and by file name" {
     let cases = [
         ("test.rs", "Rust"), ("a/test.tsx", "TSX"), ("test.h", "C Header"), ("test.yml", "YAML"), ("test.kt", "Kotlin"),
         ("x/Makefile", "Makefile"), ("Dockerfile", "Dockerfile"), ("CMakeLists.txt", "CMake"), (".zshrc", "Zsh"),
-        ("Form.Designer.cs", "C# Generated"), ("a.g.cs", "C# Generated"), ("a.cs", "C#"),
+        ("Form.Designer.cs", "C# Generated"), ("a.g.cs", "C# Generated"), ("a.cs", "C#"), ("main.blood", "Blood"),
     ]
     for (path, name) in cases {
         let found = languages.detect(path)
@@ -70,6 +70,11 @@ test "lines are code, comments or blanks" {
     assert count_as("Rust", "\"a\\\" // still a string\"") == Counts { code: 1, comments: 0, blanks: 0 }
     assert count_as("JSON", "{\n\n}") == Counts { code: 2, comments: 0, blanks: 1 }
     assert count_as("Python", "\u{a0}\u{3000}\n\u{a0}# c\r\n") == Counts { code: 0, comments: 1, blanks: 1 }
+}
+
+test "Blood has line comments, and quotes in byte literals" {
+    let source = "/// Prints.\nnamespace app\n\n    // where\nlet q = '\"' // not a string\nprintln(\"http://a.b\")\nlet css = \"\"\"\n  /* text\n  \"\"\"\nlet n = 1\n"
+    assert count_as("Blood", source) == Counts { code: 7, comments: 2, blanks: 1 }
 }
 
 test "binary files and broken lines are not counted" {

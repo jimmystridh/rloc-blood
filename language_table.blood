@@ -12,7 +12,7 @@ priv struct BuiltIn {
     quotes: str = "\"'"
 }
 
-const BUILT_IN: [BuiltIn; 142] = [
+const BUILT_IN: [BuiltIn; 143] = [
     BuiltIn { name: "Rust", line: "//", block_start: "/*", block_end: "*/", nested: true },
     BuiltIn { name: "C", line: "//", block_start: "/*", block_end: "*/" },
     BuiltIn { name: "C Header", line: "//", block_start: "/*", block_end: "*/" },
@@ -22,6 +22,7 @@ const BUILT_IN: [BuiltIn; 142] = [
     BuiltIn { name: "Objective-C++", line: "//", block_start: "/*", block_end: "*/" },
     BuiltIn { name: "D", line: "//", block_start: "/*", block_end: "*/", nested: true },
     BuiltIn { name: "Zig", line: "//", quotes: "\"" },
+    BuiltIn { name: "Blood", line: "//" },
     BuiltIn { name: "Odin", line: "//", block_start: "/*", block_end: "*/", nested: true },
     BuiltIn { name: "V", line: "//", block_start: "/*", block_end: "*/" },
     BuiltIn { name: "Nim", line: "#", block_start: "#[", block_end: "]#", nested: true },
@@ -157,7 +158,7 @@ const BUILT_IN: [BuiltIn; 142] = [
     BuiltIn { name: "SVG", block_start: "<!--", block_end: "-->" },
 ]
 
-const EXTENSIONS: [(str, str); 251] = [
+const EXTENSIONS: [(str, str); 252] = [
     ("rs", "Rust"),
     ("c", "C"),
     ("h", "C Header"),
@@ -176,6 +177,7 @@ const EXTENSIONS: [(str, str); 251] = [
     ("d", "D"),
     ("di", "D"),
     ("zig", "Zig"),
+    ("blood", "Blood"),
     ("odin", "Odin"),
     ("vv", "V"),
     ("nim", "Nim"),
