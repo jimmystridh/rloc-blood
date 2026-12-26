@@ -1,6 +1,6 @@
 # rloc (Blood)
 
-A port of [rloc](https://github.com/jimmystridh/rloc) to [Blood](https://github.com/anomalyco/blood) 0.0.23: counts lines of code, comments and blanks.
+A port of [rloc](https://github.com/jimmystridh/rloc) to [Blood](https://github.com/anomalyco/blood) 0.0.24: counts lines of code, comments and blanks.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
