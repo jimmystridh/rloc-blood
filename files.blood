@@ -88,12 +88,12 @@ priv fn walk_root(root: str, s: Selection, mut found: Vec<Found>) needs { std.sy
 priv fn walk_folder(
     folder: str, prefix: str, depth: u64, s: Selection, mut parents: Vec<std.sys.FileId>, mut found: Vec<Found>,
 ) needs { std.sys.Fs, std.sys.Env } {
-    let options = walk.Options.new([folder.clone()])
+    let options = walk.Options.from_strs([folder.clone()])
     options.hidden = s.hidden
     options.enter_git = true
     if s.max_depth is .Some(max) {
         if max <= depth { return }
-        options.max_depth = max - depth
+        options.max_depth = .Some(max - depth)
     }
     if s.skip_gitignore {
         options.gitignore = .Never
@@ -108,15 +108,17 @@ priv fn walk_folder(
     }
     let w = walk.Walk.new(options)
     while w.next() is .Some(e) {
-        let relative = if prefix == "" { e.rel.clone() } else { std.path.join(prefix, e.rel) }
+        let path = e.path.to_str_lossy()
+        let below = e.rel.to_str_lossy()
+        let relative = if prefix == "" { below } else { std.path.join(prefix, below) }
         if e.kind is .File {
-            found.push(Found { path: e.path.clone(), relative })
+            found.push(Found { path, relative })
         } else if e.kind is .Symlink && s.follow_symlinks {
-            let stat = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(e.path))? } catch { std.sys.IoError { .. } => continue }
-            if stat.kind is .File { found.push(Found { path: e.path.clone(), relative: relative.clone() }) }
-            if stat.kind is .Dir && stat.file_id() is .Some(id) && !parents.contains(id) && !s.exclude_dirs.contains(e.name) {
+            let stat = try { std.sys.Fs.stat_follow_os(e.path)? } catch { std.sys.IoError { .. } => continue }
+            if stat.kind is .File { found.push(Found { path: path.clone(), relative: relative.clone() }) }
+            if stat.kind is .Dir && stat.file_id() is .Some(id) && !parents.contains(id) && !s.exclude_dirs.contains(e.name.to_str_lossy()) {
                 parents.push(id)
-                walk_folder(e.path, relative, depth + e.depth, s, mut parents, mut found)
+                walk_folder(path, relative, depth + e.depth, s, mut parents, mut found)
                 parents.truncate(parents.len() - 1)
             }
         }

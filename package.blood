@@ -10,5 +10,5 @@ Package {
         Dep { name: "tar", source: .Blood }
     ]
     ffi: Ffi {}
-    toolchain: "0.0.24"
+    toolchain: "0.0.26"
 }
