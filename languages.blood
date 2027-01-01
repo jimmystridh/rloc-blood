@@ -88,7 +88,7 @@ struct BadDefinition { message: str }
 
 /// Adds the languages in a YAML file such as `MyLang: { extensions: [my], line_comments: ["#"] }`.
 fn Languages.add_definitions(mut l: Languages, text: str) fails { BadDefinition } {
-    let doc = yaml.parse(text) catch { yaml.Error { .. } => fail BadDefinition { message: "invalid YAML" } }
+    let doc = yaml.Doc.parse(text) catch { yaml.Error { .. } => fail BadDefinition { message: "invalid YAML" } }
     let .Some(root) = doc.root_id() else { return }
     let next = doc.first_child(root)
     while next is .Some(key) {
